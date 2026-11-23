@@ -1,16 +1,22 @@
 // Panel <-> worker contract, shared by the panel and src/worker.ts.
-import type { ActionResult, Candidate, DetailsLoad, GitAction, GraphLoad, RefsLoad, StatusLoad, WorktreeLoad } from './types'
+import type { ActionResult, Candidate, DetailsLoad, GitAction, GraphLoad, RefsLoad, SearchLoad, StatusLoad, WorktreeLoad } from './types'
 
 declare module 'orca' {
   interface PluginRequests {
     /**
      * Resolves the focused workspace's repo and reads `limit` commits after `skip`.
      * `preferredPath` shows another local workspace's repo instead: the person's pick, which also
-     * settles workspaces that share a name and branch.
+     * settles workspaces that share a name and branch. `remotes: false` leaves out the commits only
+     * remote branches reach.
      */
-    'graph.load': { input: { limit?: number; skip?: number; preferredPath?: string }; output: GraphLoad }
+    'graph.load': { input: { limit?: number; skip?: number; preferredPath?: string; remotes?: boolean }; output: GraphLoad }
     /** Every local workspace's repo, for the panel's repository menu. */
     'repo.list': { input: Record<string, never>; output: { repos: Candidate[] } }
+    /**
+     * Commits whose subject or body has every word of `query`, or that a branch or tag with every
+     * word points at. `remotes: false` leaves out what only remote branches reach, as in `graph.load`.
+     */
+    'graph.search': { input: { path: string; query: string; remotes?: boolean }; output: SearchLoad }
     /**
      * Full message, author/committer and changed files of one commit in a repo `graph.load` returned.
      * For a stash, `untracked` is its untracked-files commit, whose files are added to the list.
