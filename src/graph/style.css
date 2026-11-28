@@ -801,6 +801,7 @@ button.tree-row:hover .name {
 }
 
 .tool {
+  position: relative;
   display: inline-flex;
   flex: 1 1 0;
   align-items: center;
@@ -833,10 +834,11 @@ button.tree-row:hover .name {
   white-space: nowrap;
 }
 
-/* Hide all four labels together below 380px content-box (396px panel) so none truncate:
-   widest button ("Stash" + 2-digit count) needs ~89px (14 icon + 5 gap + ~31 label + 5 gap + 20 count + 12 pad + 2 border);
-   4 equal buttons at 92px + 3×4px gaps = 380px. Visually hidden to keep labels in the accessibility tree. */
-@container toolbar (max-width: 379px) {
+/* Hide all four labels together below 356px content-box (372px panel) so none truncate:
+   widest button ("Stash" + 2-digit count) needs ~83px (14 icon + 5 gap + ~31 label + 5 gap + ~14 count + 12 pad + 2 border);
+   4 equal buttons at 86px + 3×4px gaps = 356px. Visually hidden to keep labels in the accessibility tree,
+   and counts move out of flow so every icon stays centred. */
+@container toolbar (max-width: 355px) {
   .tool-label {
     position: absolute;
     width: 1px;
@@ -848,6 +850,13 @@ button.tree-row:hover .name {
     clip-path: inset(50%);
     white-space: nowrap;
     border: 0;
+  }
+
+  .tool .count {
+    position: absolute;
+    top: 50%;
+    left: calc(50% + 10px);
+    transform: translateY(-50%);
   }
 }
 
@@ -878,15 +887,12 @@ button.tree-row:hover .name {
 
 .tool .count {
   flex: none;
-  min-width: 16px;
-  padding: 0 4px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--orca-primary, #3b82f6) 22%, transparent);
-  font-size: 10px;
-  font-weight: 600;
-  line-height: 16px;
+  color: var(--muted);
+  font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
   font-variant-numeric: tabular-nums;
-  text-align: center;
 }
 
 .tool .count:empty {
