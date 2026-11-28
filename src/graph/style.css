@@ -796,11 +796,13 @@ button.tree-row:hover .name {
   border-bottom: 1px solid var(--border);
   background: var(--surface-1);
   flex: none;
+  container-type: inline-size;
+  container-name: toolbar;
 }
 
 .tool {
   display: inline-flex;
-  flex: 1 1 auto;
+  flex: 1 1 0;
   align-items: center;
   justify-content: center;
   gap: 5px;
@@ -829,6 +831,24 @@ button.tree-row:hover .name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Hide all four labels together below 380px content-box (396px panel) so none truncate:
+   widest button ("Stash" + 2-digit count) needs ~89px (14 icon + 5 gap + ~31 label + 5 gap + 20 count + 12 pad + 2 border);
+   4 equal buttons at 92px + 3×4px gaps = 380px. Visually hidden to keep labels in the accessibility tree. */
+@container toolbar (max-width: 379px) {
+  .tool-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
 }
 
 .tool:active:not(:disabled) {
