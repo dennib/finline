@@ -23,6 +23,12 @@
 - Follows the focused Orca workspace and refreshes by itself when HEAD, branches, tags or the
   index change, from Orca, a terminal or an agent.
 - Loads 200 commits at a time as you scroll.
+- Search the whole history (or just the current branch) by subject, body (an issue ID, say) or
+  hash: the header's magnifier, Ctrl+F (⌘F) or `/` in the panel, or the "Search commits" command.
+  Multiple words match in any order (`dev 245` matches `DEV-245`); quote a phrase (`"exact text"`)
+  to match spaces literally. Results group by branch, and "Show in graph" jumps straight to a
+  matching commit in the full graph. The command has no global shortcut by default; set one in Orca
+  under Settings → Keyboard Shortcuts → Plugins.
 - Click a commit to open its details under it: hash, parents, author and committer, the full
   message, and the changed files as a folder tree with line counts.
 - Fits the narrow sidebar: author and hash columns appear only when there is room.
