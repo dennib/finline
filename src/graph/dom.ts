@@ -16,6 +16,48 @@ export function svg<K extends keyof SVGElementTagNameMap>(
   return node
 }
 
+/** Splits a search query into lowercased, deduplicated terms (`"quoted phrases"` stay whole). */
+export function searchTerms(query: string): string[] {
+  const needles: string[] = []
+  for (const [, quoted, word] of query.matchAll(/"([^"]*)"?|(\S+)/g)) {
+    const term = (quoted ?? word).trim().toLowerCase()
+    if (term && !needles.includes(term)) needles.push(term)
+  }
+  return needles
+}
+
+/** `text` as text nodes, with every occurrence of each term in `query` (ignoring case) in a `mark.match`. */
+export function highlight(text: string, query: string): (Node | string)[] {
+  if (!query) return [text]
+  const needles = searchTerms(query)
+  if (needles.length === 0) return [text]
+  const haystack = text.toLowerCase()
+  const hits: Array<[number, number]> = []
+  for (const needle of needles) {
+    for (let at = haystack.indexOf(needle); at >= 0; at = haystack.indexOf(needle, at + needle.length)) {
+      hits.push([at, at + needle.length])
+    }
+  }
+  if (hits.length === 0) return [text]
+  // Sort and merge overlapping/adjacent ranges so each matched span becomes one <mark>.
+  hits.sort((a, b) => a[0] - b[0] || b[1] - a[1])
+  const merged: Array<[number, number]> = [hits[0]]
+  for (let i = 1; i < hits.length; i++) {
+    const prev = merged[merged.length - 1]
+    if (hits[i][0] <= prev[1]) prev[1] = Math.max(prev[1], hits[i][1])
+    else merged.push(hits[i])
+  }
+  const parts: (Node | string)[] = []
+  let from = 0
+  for (const [start, end] of merged) {
+    if (start > from) parts.push(text.slice(from, start))
+    parts.push(el('mark', 'match', text.slice(start, end)))
+    from = end
+  }
+  if (from < text.length) parts.push(text.slice(from))
+  return parts
+}
+
 /** A 16×16 stroked icon from one path. */
 export function icon(d: string, cls = ''): SVGSVGElement {
   const node = svg('svg', { viewBox: '0 0 16 16', 'aria-hidden': 'true' })

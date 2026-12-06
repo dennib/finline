@@ -198,7 +198,7 @@ button {
   stroke-linejoin: round;
 }
 
-.loading .icon svg {
+.loading #refresh svg {
   animation: spin 0.8s linear infinite;
 }
 
@@ -425,6 +425,158 @@ button {
 .more {
   padding: 8px 12px;
   color: var(--muted);
+}
+
+/* ---- Commit search ---- */
+
+#search-toggle.on {
+  background: var(--selected);
+}
+
+.search-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-1);
+  flex: none;
+}
+
+.search-bar > svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+
+.search-bar .input {
+  flex: 1;
+  min-width: 0;
+}
+
+.search-scope {
+  flex: none;
+  max-width: 96px;
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--surface-line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out;
+}
+
+.search-scope:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+
+.search-scope.on {
+  border-color: color-mix(in srgb, var(--orca-primary, #3b82f6) 60%, transparent);
+  background: var(--selected);
+  color: var(--fg);
+}
+
+.search-count {
+  flex: none;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+/* Search results grouped by branch, without the multi-lane SVG graph. */
+.search-group + .search-group {
+  border-top: 1px solid var(--surface-line);
+}
+
+.search-group-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 10px 4px 6px;
+  border: 0;
+  background: var(--surface-1);
+  cursor: pointer;
+  text-align: left;
+}
+
+.search-group-head:hover {
+  background: var(--hover);
+}
+
+.search-group-head .chevron {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 140ms ease-out;
+}
+
+.search-group-head[aria-expanded='true'] .chevron {
+  transform: rotate(90deg);
+}
+
+.search-group-count {
+  margin-left: auto;
+  color: var(--muted);
+  font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
+  font-size: 11px;
+}
+
+.rows.searching .row {
+  height: auto;
+  min-height: var(--row-h);
+  padding: 2px 8px 2px 18px;
+}
+
+.empty-action {
+  display: block;
+  margin: 10px auto 0;
+  padding: 4px 10px;
+  border: 1px solid var(--surface-line);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.empty-action:hover {
+  background: var(--hover);
+}
+
+.result-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.body-match {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+mark.match {
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--lane-1) 35%, transparent);
+  color: inherit;
 }
 
 /* ---- Commit details: an expanded row under the selected commit ---- */

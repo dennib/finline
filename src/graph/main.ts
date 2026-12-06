@@ -12,13 +12,14 @@ import type {
   Ref,
   RepoInfo,
   RepoStatus,
+  SearchScope,
   Stash,
   StatusLoad,
   WorktreeChanges,
   WorktreeLoad
 } from '../types.ts'
 import { commitMenu, createToolbar, initActions, initBranchSwitcher, refMenu, renderBanner, stashMenu, worktreeMenu } from './actions.ts'
-import { el, icon, ICONS, moving, svg } from './dom.ts'
+import { el, highlight, icon, ICONS, moving, searchTerms, svg } from './dom.ts'
 import { orca } from './frame.ts'
 import { openMenu, tooltip, type MenuEntry } from './overlay.ts'
 
@@ -43,6 +44,12 @@ const rowsEl = $<HTMLElement>('rows')
 const moreEl = $<HTMLElement>('more')
 const detailsEl = $<HTMLElement>('details')
 const bannerEl = $<HTMLElement>('banner')
+const searchToggleEl = $<HTMLButtonElement>('search-toggle')
+const searchBarEl = $<HTMLElement>('search-bar')
+const searchInputEl = $<HTMLInputElement>('search-input')
+const searchScopeEl = $<HTMLButtonElement>('search-scope')
+const searchCountEl = $<HTMLElement>('search-count')
+const searchCloseEl = $<HTMLButtonElement>('search-close')
 
 let repo: RepoInfo | null = null
 /** Commits loaded so far, in `git log` order; paging counts these. */
@@ -56,6 +63,17 @@ let selected: string | null = null
 let seq = 0
 let loading = false
 let loadingMore = false
+/** The search typed in the field, trimmed; empty shows the graph. */
+let query = ''
+/** The search `commits` answers; behind `query` while its results are on the way. */
+let shownQuery = ''
+/** Whether search covers all branches or only the current branch (HEAD). */
+let searchScope: SearchScope = 'all'
+let shownScope: SearchScope = 'all'
+/** Collapsed branch group keys in the current search results. */
+const collapsedGroups = new Set<string>()
+/** The graph as it was before the search results replaced it, to bring it back at once. */
+let graphBefore: { commits: Commit[]; stashes: Stash[]; hasMore: boolean; scrollTop: number } | null = null
 
 // ---- Pinning: which repo a workspace is, when name + branch match several ---------------------
 // readContext has no workspace id, but terminal ids are unique, so the pin is keyed by them.
@@ -115,36 +133,50 @@ async function unpin(): Promise<void> {
 
 // ---- Loading -------------------------------------------------------------------------------
 
-async function request(input: { limit: number; skip: number }): Promise<GraphLoad> {
+async function request(input: { limit: number; skip: number }, search: string, scope: SearchScope): Promise<GraphLoad> {
   const preferred = await pinnedPath()
-  // The host refuses keys whose value is undefined, so add preferredPath only when set.
-  return orca.plugin.request('graph.load', preferred ? { ...input, preferredPath: preferred } : input)
+  // The host refuses keys whose value is undefined, so add optional fields only when set.
+  return orca.plugin.request('graph.load', {
+    ...input,
+    ...(preferred ? { preferredPath: preferred } : {}),
+    ...(search ? { query: search } : {}),
+    ...(search && scope === 'current' ? { scope } : {})
+  })
 }
 
 /** Reloads from the top, keeping as many commits as are already shown. */
 async function refresh(): Promise<void> {
   const mine = ++seq
+  const search = query
+  const scope = searchScope
   setLoading(true)
   try {
-    const result = await request({ skip: 0, limit: Math.max(PAGE, commits.length) })
+    // A new search or scope starts with one page.
+    const same = search === shownQuery && (!search || scope === shownScope)
+    const result = await request({ skip: 0, limit: same ? Math.max(PAGE, commits.length) : PAGE }, search, scope)
     if (mine !== seq) return
-    await apply(result, false)
+    await apply(result, false, search, scope, mine)
   } catch (error) {
-    if (mine === seq) showError(error)
+    if (mine === seq) {
+      searchCountEl.textContent = ''
+      showError(error)
+    }
   } finally {
     if (mine === seq) setLoading(false)
   }
 }
 
 async function loadMore(): Promise<void> {
-  if (!hasMore || loading || loadingMore) return
+  if (!hasMore || loading || loadingMore || query !== shownQuery || (query && searchScope !== shownScope)) return
   const mine = seq
+  const search = query
+  const scope = searchScope
   loadingMore = true
   moreEl.hidden = false
   try {
-    const result = await request({ skip: commits.length, limit: PAGE })
+    const result = await request({ skip: commits.length, limit: PAGE }, search, scope)
     if (mine !== seq) return
-    await apply(result, true)
+    await apply(result, true, search, scope, mine)
   } catch (error) {
     if (mine === seq) showError(error)
   } finally {
@@ -153,9 +185,11 @@ async function loadMore(): Promise<void> {
   }
 }
 
-async function apply(result: GraphLoad, append: boolean): Promise<void> {
+/** Shows the answer to request `mine`, made for the search `search` and `scope`. */
+async function apply(result: GraphLoad, append: boolean, search: string, scope: SearchScope, mine: number): Promise<void> {
   pickedRepo = result.ok && result.resolvedBy.startsWith('pinned')
   if (!result.ok) {
+    resetSearch()
     repo = null
     commits = []
     stashes = []
@@ -169,12 +203,26 @@ async function apply(result: GraphLoad, append: boolean): Promise<void> {
     return
   }
   if (result.resolvedBy.startsWith('pinned')) await pin(result.repo.path) // new terminals inherit it
+  if (mine !== seq) return
   const switched = repo?.path !== result.repo.path
+  // A search belongs to the repository it was typed for.
+  if (switched && repo && (query || shownQuery)) {
+    resetSearch()
+    commits = []
+    void refresh()
+    return
+  }
+  const newSearch = search !== shownQuery || (Boolean(search) && scope !== shownScope)
+  if (search && !shownQuery) graphBefore = { commits, stashes, hasMore, scrollTop: listEl.scrollTop }
   const shown = new Set(switched ? [] : commits.map((c) => c.hash))
   repo = result.repo
   commits = append ? commits.concat(result.commits) : result.commits
   stashes = result.stashes ?? []
   hasMore = result.hasMore
+  shownQuery = search
+  shownScope = scope
+  if (newSearch) collapsedGroups.clear()
+  if (!search) graphBefore = null
   if (switched) {
     status = null // the other repo's: no uncommitted-changes row until this one's status arrives
     detailsCache.clear()
@@ -184,8 +232,13 @@ async function apply(result: GraphLoad, append: boolean): Promise<void> {
   hideMessage()
   renderHeader()
   renderList()
+  if (newSearch) {
+    listEl.scrollTop = 0
+    void loadDetails(selected) // its highlights follow the search
+  }
   if (!append) {
-    animateArrivals(shown)
+    moreEl.hidden = true
+    if (!search) animateArrivals(shown)
     void loadStatus()
   }
   // A short page may not fill the list; keep loading until it scrolls.
@@ -258,7 +311,7 @@ function wipCount(): number {
 /** The row's subject, empty without a row; a change means the list has to be redrawn. */
 function wipLabel(): string {
   const count = wipCount()
-  return count > 0 && commits.length > 0 ? `Uncommitted changes (${count})` : ''
+  return count > 0 && commits.length > 0 && !shownQuery ? `Uncommitted changes (${count})` : ''
 }
 
 function wipCommit(): Commit | null {
@@ -358,7 +411,7 @@ const laneColor = (i: number) => `var(--lane-${i % LANE_COLORS})`
 
 /** The first tag on a detached HEAD's commit, when that commit is loaded. */
 function detachedTag(): string | undefined {
-  const head = commits.find((c) => c.refs.some((r) => r.kind === 'detached'))
+  const head = (graphBefore?.commits ?? commits).find((c) => c.refs.some((r) => r.kind === 'detached'))
   return head?.refs.find((r) => r.kind === 'tag')?.name
 }
 
@@ -378,6 +431,7 @@ function renderHeader(): void {
   switchRepoEl.classList.toggle('on', pickedRepo)
   const where = repo ? `${repo.path}\n` : ''
   switchRepoEl.title = `${where}${pickedRepo ? 'Picked: not following the focused workspace. Click to change' : 'Click to show another repository'}`
+  renderSearchScope()
 }
 
 // ---- Motion --------------------------------------------------------------------------------
@@ -454,6 +508,13 @@ function buildRows(wip: Commit | null): Commit[] {
 }
 
 function renderList(): void {
+  rowsEl.classList.toggle('searching', shownQuery !== '')
+  graphEl.toggleAttribute('hidden', shownQuery !== '')
+  renderSearchCount()
+  if (shownQuery) {
+    renderResults()
+    return
+  }
   const wip = wipCommit()
   rows = buildRows(wip)
   layout = layoutGraph(rows)
@@ -470,11 +531,101 @@ function renderList(): void {
   placeDetails()
 }
 
+const GROUP_ORDER: Record<Ref['kind'], number> = { head: 0, detached: 0, branch: 1, remote: 2, tag: 3, stash: 4 }
+
+interface SearchGroup {
+  key: string
+  ref: Ref | null
+  commits: Commit[]
+}
+
+/** Groups search results by their source branch, current branch first, then local, then remote. */
+function groupResults(list: Commit[]): SearchGroup[] {
+  const byKey = new Map<string, SearchGroup>()
+  for (const commit of list) {
+    const ref = commit.source ?? null
+    const key = ref ? `${ref.kind}:${ref.name}` : 'other'
+    let group = byKey.get(key)
+    if (!group) {
+      group = { key, ref, commits: [] }
+      byKey.set(key, group)
+    }
+    group.commits.push(commit)
+  }
+  return [...byKey.values()].sort(
+    (a, b) => (a.ref ? GROUP_ORDER[a.ref.kind] : 9) - (b.ref ? GROUP_ORDER[b.ref.kind] : 9)
+  )
+}
+
+/** Search results grouped by branch, without the multi-lane SVG graph. */
+function renderResults(): void {
+  layout = layoutGraph([])
+  graphWidth = 0
+  if (commits.length === 0) {
+    rows = []
+    const empty = el('div', 'empty')
+    const on = shownScope === 'current' ? ` on ${repo?.branch ?? 'HEAD'}` : ''
+    empty.append(el('span', '', `No commits match "${shownQuery}"${on}`))
+    if (shownScope === 'current') {
+      const widen = el('button', 'empty-action', 'Search all branches')
+      widen.type = 'button'
+      widen.addEventListener('click', () => setSearchScope('all'))
+      empty.append(widen)
+    }
+    rowsEl.replaceChildren(empty)
+    placeDetails()
+    drawGraph()
+    return
+  }
+  const groups = groupResults(commits)
+  const visible: Commit[] = []
+  const nodes = groups.map((group, color) => {
+    const collapsed = collapsedGroups.has(group.key)
+    const section = el('div', 'search-group')
+    const head = el('button', 'search-group-head')
+    head.type = 'button'
+    head.setAttribute('aria-expanded', String(!collapsed))
+    const badgeCls = !group.ref
+      ? 'ref'
+      : group.ref.kind === 'head' || group.ref.kind === 'detached'
+        ? 'ref head'
+        : group.ref.kind === 'remote'
+          ? 'ref remote-only'
+          : 'ref branch'
+    const pill = el('span', badgeCls)
+    pill.style.color = laneColor(color)
+    pill.append(el('span', 'name', group.ref?.name ?? 'Other'))
+    head.append(chevron(), pill, el('span', 'search-group-count', String(group.commits.length)))
+    head.addEventListener('click', () => {
+      if (collapsedGroups.has(group.key)) collapsedGroups.delete(group.key)
+      else collapsedGroups.add(group.key)
+      renderResults()
+    })
+    const body = el('div', 'search-group-rows')
+    body.hidden = collapsed
+    for (const commit of group.commits) {
+      body.append(renderRow(commit, 0, color))
+      if (!collapsed) visible.push(commit)
+    }
+    section.append(head, body)
+    return section
+  })
+  rows = visible
+  rowsEl.replaceChildren(...nodes)
+  placeDetails()
+  drawGraph()
+}
+
 /**
  * Draws lanes and nodes. Rows below the expanded commit move down by the details' height, and
  * the lanes run straight through it.
  */
 function drawGraph(): void {
+  if (shownQuery) {
+    nodeEls = []
+    graphEl.replaceChildren()
+    return
+  }
   // Follow where the details actually are, not the selection: they stay put while closing.
   const anchor = detailsEl.hidden ? undefined : (detailsEl.previousElementSibling as HTMLElement | null)?.dataset.hash
   const open = anchor ? rows.findIndex((c) => c.hash === anchor) : -1
@@ -522,14 +673,23 @@ function renderRow(commit: Commit, indent: number, color: number): HTMLElement {
   const isHead = commit.refs.some((r) => r.kind === 'head' || r.kind === 'detached')
   const isStash = commit.refs[0]?.kind === 'stash'
   const row = el('div', isHead ? 'row head' : isStash ? 'row stash' : 'row')
-  row.style.paddingLeft = `${indent}px`
+  if (indent) row.style.paddingLeft = `${indent}px`
   row.dataset.hash = commit.hash
   row.setAttribute('role', 'option')
   row.setAttribute('aria-selected', String(commit.hash === selected))
   row.title = `${isStash ? commit.refs[0].name : commit.shortHash} · ${commit.author} · ${new Date(commit.authoredAt).toLocaleString()}\n${commit.subject}${isStash ? '\nStashed changes: right-click to apply, pop or drop' : ''}`
   row.append(...renderRefs(commit.refs, color))
+  const subject = el('span', 'subject')
+  subject.append(...highlight(commit.subject, shownQuery))
+  let text: HTMLElement = subject
+  if (commit.bodyMatch) {
+    const body = el('span', 'body-match')
+    body.append(...highlight(commit.bodyMatch, shownQuery))
+    text = el('span', 'result-text')
+    text.append(subject, body)
+  }
   row.append(
-    el('span', 'subject', commit.subject),
+    text,
     el('span', 'author', commit.author),
     el('span', 'date', shortAge(commit.authoredAt)),
     el('span', 'hash', commit.shortHash)
@@ -760,9 +920,19 @@ function renderWorktree(changes: WorktreeChanges): void {
   morphDetails(() => detailsEl.replaceChildren(detailsControls(), grid))
 }
 
-/** Top-right of the details: the row's actions (⋯) and close. */
+/** Top-right of the details: "Show in graph" (while searching), actions (⋯) and close. */
 function detailsControls(): HTMLElement {
   const controls = el('div', 'details-controls')
+  if (shownQuery && selected && selected !== WORKTREE && !stashOf(selected)) {
+    const hash = selected
+    const locate = el('button', 'icon details-locate')
+    locate.type = 'button'
+    locate.title = 'Show in graph'
+    locate.setAttribute('aria-label', 'Show in graph')
+    locate.append(icon('M8 2.5v2M8 11.5v2M2.5 8h2M11.5 8h2M8 5a3 3 0 1 1 0 6a3 3 0 0 1 0-6z'))
+    locate.addEventListener('click', () => void showInGraph(hash))
+    controls.append(locate)
+  }
   const more = el('button', 'icon details-more')
   more.type = 'button'
   more.title = 'Actions (right-click a row or badge, or Shift+F10)'
@@ -811,7 +981,9 @@ function renderDetails(d: CommitDetails): void {
     field('Author Date', el('span', '', fullDate(d.authoredAt)))
     field('Committer', ...person(d.committer, d.committerEmail))
     field('Committer Date', el('span', '', fullDate(d.committedAt)))
-    info.append(meta, el('pre', 'details-message', d.message))
+    const message = el('pre', 'details-message')
+    message.append(...highlight(d.message, shownQuery))
+    info.append(meta, message)
   }
 
   const grid = el('div', 'details-grid')
@@ -830,7 +1002,8 @@ const fullDate = (at: number) => new Date(at).toString()
 function parentLink(hash: string): HTMLElement {
   const link = el('button', 'parent mono', hash)
   link.type = 'button'
-  link.title = rows.some((c) => c.hash === hash) ? 'Show this commit' : 'Not loaded yet: scroll down to load it'
+  const missing = shownQuery ? 'Not among the search results' : 'Not loaded yet: scroll down to load it'
+  link.title = rows.some((c) => c.hash === hash) ? 'Show this commit' : missing
   link.addEventListener('click', () => reveal(hash, true))
   return link
 }
@@ -1035,18 +1208,205 @@ rowsEl.addEventListener('mouseleave', () => setHotRow(-1))
 
 listEl.addEventListener('keydown', (event) => {
   if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
-  event.preventDefault()
   const index = rows.findIndex((c) => c.hash === selected)
+  if (event.key === 'ArrowUp' && shownQuery && index <= 0) {
+    event.preventDefault()
+    searchInputEl.focus()
+    searchInputEl.select()
+    return
+  }
+  event.preventDefault()
   const next = Math.min(rows.length - 1, Math.max(0, index + (event.key === 'ArrowDown' ? 1 : -1)))
   if (!rows[next]) return
   reveal(rows[next].hash)
 })
 
-document.addEventListener('keydown', (event) => {
-  // A menu or dialog that handled Escape already marked it.
-  if (event.key === 'Escape' && selected && !event.defaultPrevented) {
-    select(null)
+// ---- Search --------------------------------------------------------------------------------
+
+const SEARCH_DELAY_MS = 250
+let searchTimer: ReturnType<typeof setTimeout> | null = null
+
+function cancelSearchTimer(): void {
+  if (searchTimer) clearTimeout(searchTimer)
+  searchTimer = null
+}
+
+function showSearchBar(open: boolean): void {
+  searchBarEl.hidden = !open
+  searchToggleEl.classList.toggle('on', open)
+  searchToggleEl.setAttribute('aria-pressed', String(open))
+}
+
+function openSearch(): void {
+  // A dialog is modal: the field would take focus behind it.
+  if (!repo || document.querySelector('.dialog-backdrop')) return
+  showSearchBar(true)
+  searchInputEl.focus()
+  searchInputEl.select()
+}
+
+/** Closes the field and forgets the search, leaving the list to the caller. */
+function resetSearch(): void {
+  cancelSearchTimer()
+  query = ''
+  shownQuery = ''
+  searchScope = 'all'
+  shownScope = 'all'
+  collapsedGroups.clear()
+  graphBefore = null
+  searchInputEl.value = ''
+  searchCountEl.textContent = ''
+  renderSearchScope()
+  showSearchBar(false)
+}
+
+function renderSearchScope(): void {
+  const current = searchScope === 'current'
+  searchScopeEl.textContent = current ? (repo?.branch ?? 'HEAD') : 'All'
+  searchScopeEl.classList.toggle('on', current)
+  searchScopeEl.setAttribute('aria-pressed', String(current))
+}
+
+function setSearchScope(next: SearchScope): void {
+  if (next === searchScope) return
+  searchScope = next
+  renderSearchScope()
+  if (query) {
+    cancelSearchTimer()
+    renderSearchCount()
+    void refresh()
+  }
+}
+
+/** Closes search and jumps to `hash` in the full commit graph, loading extra pages if needed. */
+async function showInGraph(hash: string): Promise<void> {
+  const before = graphBefore
+  cancelSearchTimer()
+  query = ''
+  shownQuery = ''
+  searchScope = 'all'
+  shownScope = 'all'
+  collapsedGroups.clear()
+  graphBefore = null
+  searchInputEl.value = ''
+  searchCountEl.textContent = ''
+  renderSearchScope()
+  showSearchBar(false)
+  if (before) {
+    ;({ commits, stashes, hasMore } = before)
+    moreEl.hidden = true
+    renderList()
+  } else {
+    await refresh()
+  }
+  const MAX_JUMP_PAGES = 5
+  for (let i = 0; i < MAX_JUMP_PAGES && !rows.some((c) => c.hash === hash) && hasMore; i++) {
+    await loadMore()
+  }
+  listEl.focus()
+  if (rows.some((c) => c.hash === hash)) reveal(hash, true)
+}
+
+/** Takes a new search from the field; an empty one brings the graph back at once. */
+function setQuery(next: string): void {
+  if (next === query) return
+  query = next
+  seq++ // answers to the previous search are stale now
+  cancelSearchTimer()
+  renderSearchCount()
+  if (query) {
+    searchTimer = setTimeout(() => void refresh(), SEARCH_DELAY_MS)
+    return
+  }
+  const before = graphBefore
+  if (before) {
+    ;({ commits, stashes, hasMore } = before)
+    shownQuery = ''
+    shownScope = 'all'
+    collapsedGroups.clear()
+    graphBefore = null
+    moreEl.hidden = true
+    renderList()
+    listEl.scrollTop = before.scrollTop
+    void loadDetails(selected)
+  }
+  hideMessage()
+  void refresh()
+}
+
+function closeSearch(): void {
+  setQuery('')
+  resetSearch()
+  listEl.focus()
+}
+
+function renderSearchCount(): void {
+  const count = commits.length
+  const pending = query !== shownQuery || searchScope !== shownScope
+  searchCountEl.textContent = !query
+    ? ''
+    : pending
+      ? 'Searching…'
+      : count === 0
+        ? 'No matches'
+        : `${count}${hasMore ? '+' : ''} ${count === 1 && !hasMore ? 'match' : 'matches'}`
+}
+
+const readSearchInput = () => (searchTerms(searchInputEl.value).length > 0 ? searchInputEl.value.trim() : '')
+
+searchInputEl.addEventListener('input', () => setQuery(readSearchInput()))
+searchInputEl.addEventListener('keydown', (event) => {
+  if (event.isComposing) return
+  if (event.key === 'Enter') {
+    event.preventDefault()
+    cancelSearchTimer()
+    setQuery(readSearchInput())
+    cancelSearchTimer()
+    if (query) void refresh()
+  } else if (event.key === 'ArrowDown' && query === shownQuery && searchScope === shownScope && shownQuery && rows[0]) {
+    event.preventDefault()
     listEl.focus()
+    reveal(rows[0].hash)
+  }
+})
+searchScopeEl.addEventListener('click', () => setSearchScope(searchScope === 'all' ? 'current' : 'all'))
+tooltip(searchScopeEl, () => {
+  const branch = repo?.branch ?? 'HEAD'
+  return {
+    label:
+      searchScope === 'current'
+        ? `Searching only ${branch} · click to search all branches`
+        : `Searching all branches · click to search only ${branch}`
+  }
+})
+searchToggleEl.addEventListener('click', () => (searchBarEl.hidden ? openSearch() : closeSearch()))
+searchCloseEl.addEventListener('click', closeSearch)
+// The manifest binds no global key: the person can give the command one in Orca.
+const SEARCH_KEY = /Mac/.test(navigator.platform) ? '⌘F' : 'Ctrl+F'
+tooltip(searchToggleEl, () => ({ label: `Search commits (${SEARCH_KEY} or / in panel) · bind globally in Orca Shortcuts` }))
+orca.plugin.on('search.open', () => openSearch())
+
+document.addEventListener('keydown', (event) => {
+  // A menu or dialog that handled the key already marked it.
+  if (event.defaultPrevented) return
+  const key = event.key.toLowerCase()
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && key === 'f') {
+    event.preventDefault()
+    openSearch()
+  } else if (key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    const target = event.target as HTMLElement
+    if (target.isContentEditable || target.closest('input, textarea, select')) return
+    if (document.querySelector('.menu, .dialog-backdrop')) return
+    event.preventDefault()
+    openSearch()
+  } else if (event.key === 'Escape') {
+    if (!searchBarEl.hidden) {
+      event.preventDefault()
+      closeSearch()
+    } else if (selected) {
+      select(null)
+      listEl.focus()
+    }
   }
 })
 
