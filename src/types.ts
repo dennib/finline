@@ -8,6 +8,8 @@ export interface Ref {
   kind: RefKind
 }
 
+export type SearchScope = 'all' | 'current'
+
 export interface Commit {
   hash: string
   shortHash: string
@@ -17,6 +19,10 @@ export interface Commit {
   authoredAt: number
   subject: string
   refs: Ref[]
+  /** Search results only: the body line that matched, when at least one term isn't in the subject. */
+  bodyMatch?: string
+  /** Search results only: the branch (or detached HEAD) this commit was reached from. */
+  source?: Ref
 }
 
 /** git's status letters: added, modified, deleted, renamed, copied, type changed, unmerged, unknown. */

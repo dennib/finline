@@ -10,6 +10,7 @@ import {
   currentBranch,
   gitDirs,
   gitVersion,
+  parseQuery,
   readCommitDetails,
   readCommits,
   readRefList,
@@ -246,19 +247,29 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  orca.panels.handle('graph.load', async ({ limit, skip, preferredPath }, { signal }): Promise<GraphLoad> => {
+  // The manifest's command (palette or shortcut): the panel owns the search field.
+  orca.commands.register('searchCommits', () => {
+    orca.panels.post('search.open', {})
+  })
+
+  orca.panels.handle('graph.load', async ({ limit, skip, preferredPath, query, scope }, { signal }): Promise<GraphLoad> => {
     const resolved = await resolveRepo(orca, preferredPath)
     if (!resolved.ok) return resolved
     const max = Math.min(Math.max(1, limit ?? DEFAULT_LIMIT), MAX_LIMIT)
     const from = Math.max(0, skip ?? 0)
+    const search = query && parseQuery(query).length > 0 ? query.trim() : ''
     try {
-      const remotes = await remoteNames(resolved.path)
-      const [version, branch, stashes, page] = await Promise.all([
+      const [remotes, branch] = await Promise.all([remoteNames(resolved.path), currentBranch(resolved.path)])
+      const [version, stashes, page] = await Promise.all([
         gitVersion(resolved.path),
-        currentBranch(resolved.path),
-        readStashes(resolved.path, MAX_STASHES, signal),
+        // Search results list commits only.
+        search ? [] : readStashes(resolved.path, MAX_STASHES, signal),
         // One extra tells us whether another page exists.
-        readCommits(resolved.path, { skip: from, limit: max + 1, remotes }, signal)
+        readCommits(
+          resolved.path,
+          { skip: from, limit: max + 1, remotes, ...(search ? { query: search, scope, branch } : {}) },
+          signal
+        )
       ])
       const watching = await watchRepo(resolved.path)
       served.add(resolved.path)

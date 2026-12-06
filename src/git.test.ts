@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { git, parseDiffTree, parseRefList, parseStatus, readCommits, readRefList, readStashes, readUntrackedOfStash, readWorktreeChanges, stashAt } from './git.ts'
+import { git, parseDiffTree, parseQuery, parseRefList, parseStatus, readCommits, readRefList, readStashes, readUntrackedOfStash, readWorktreeChanges, stashAt } from './git.ts'
 
 const Z = '0000000000000000000000000000000000000000'
 const raw = (status: string) => `:100644 100644 ${Z} ${Z} ${status}`
@@ -171,6 +171,93 @@ test('readRefList reads local branches with their worktree, and tags', async () 
 
     await run('switch', '-q', '--detach', 'refs/tags/v1.0') // what checkoutTag runs
     assert.equal((await run('rev-parse', '--abbrev-ref', 'HEAD')).trim(), 'HEAD')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('search matches subject, body or hash as plain text, ignoring case', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'finline-search-'))
+  try {
+    const run = (...args: string[]) => git(dir, args)
+    await run('init', '-q', '-b', 'main')
+    await run('config', 'user.email', 'test@example.com')
+    await run('config', 'user.name', 'Test')
+    const commit = async (...messages: string[]) => {
+      await run('commit', '-q', '--allow-empty', ...messages.flatMap((m) => ['-m', m]))
+      return (await run('rev-parse', 'HEAD')).trim()
+    }
+    const subject = await commit('Add Login page')
+    const body = await commit('Fix crash', 'Some context.\n  Closes   [DEV-245] for good  ')
+    const meta = await commit('Bump c++ build (#10)', 'Pass --flag to foo.bar')
+    const long = await commit('Long body', `${'a '.repeat(200)}NEEDLE ${'b '.repeat(200)}`)
+    const other = await commit('fooXbar D flag')
+    const find = (query: string, skip = 0, limit = 10) => readCommits(dir, { skip, limit, remotes: [], query })
+    const hashes = async (query: string) => (await find(query)).map((c) => c.hash)
+
+    assert.deepEqual(await hashes('Login page'), [subject])
+    assert.deepEqual(await hashes('  lOGIN  '), [subject])
+    assert.equal((await find('login'))[0].bodyMatch, undefined)
+
+    const [found] = await find('dev-245')
+    assert.equal(found.hash, body)
+    assert.equal(found.subject, 'Fix crash')
+    assert.equal(found.bodyMatch, 'Closes [DEV-245] for good')
+
+    // Multiple whitespace-separated terms all have to match (AND), across subject and body.
+    assert.deepEqual(await hashes('dev 245'), [body])
+    assert.equal((await find('dev 245'))[0].bodyMatch, 'Closes [DEV-245] for good')
+    assert.deepEqual(await hashes('crash dev 245'), [body])
+    assert.equal((await find('crash dev 245'))[0].bodyMatch, 'Closes [DEV-245] for good')
+    // Quoted phrases stay whole, so spaces inside quotes are matched literally.
+    assert.deepEqual(await hashes('"dev 245"'), [])
+    assert.deepEqual(await hashes('"for good" crash'), [body])
+    assert.deepEqual(parseQuery('  dev  "for good"  ""  "open '), ['dev', 'for good', 'open'])
+
+    assert.deepEqual(await hashes('[DEV-245]'), [body])
+    assert.deepEqual(await hashes('(#10)'), [meta])
+    assert.deepEqual(await hashes('c++'), [meta])
+    assert.deepEqual(await hashes('--flag'), [meta])
+    assert.deepEqual(await hashes('foo.bar'), [meta])
+    assert.deepEqual(await hashes('no such thing'), [])
+
+    const cut = (await find('needle'))[0]
+    assert.equal(cut.hash, long)
+    assert.match(cut.bodyMatch!, /^….*NEEDLE.*…$/)
+    assert.ok(cut.bodyMatch!.length <= 142)
+
+    assert.deepEqual(await hashes(subject.slice(0, 7)), [subject])
+    assert.deepEqual(await hashes(subject.slice(0, 7).toUpperCase()), [subject])
+
+    // A hash match comes first and takes one place in the paging.
+    const prefix = other.slice(0, 8)
+    const first = await commit(`mentions ${prefix} once`)
+    const second = await commit(`mentions ${prefix} twice`)
+    assert.deepEqual(await hashes(prefix), [other, second, first])
+    assert.deepEqual((await find(prefix, 0, 2)).map((c) => c.hash), [other, second])
+    assert.deepEqual((await find(prefix, 2, 2)).map((c) => c.hash), [first])
+
+    // A branch named like a hash is not a hash match.
+    await run('branch', 'cafe', subject)
+    assert.deepEqual(await hashes('cafe'), [])
+
+    // Results carry their source branch, and scope='current' limits matches to HEAD.
+    await run('checkout', '-q', '-b', 'feat/linear')
+    const onFeature = await commit('Handle feature', 'Refs DEV-999')
+    await run('checkout', '-q', 'main')
+    const allBranchMatches = await readCommits(dir, { skip: 0, limit: 10, remotes: [], query: 'dev-999', branch: 'main' })
+    assert.deepEqual(allBranchMatches.map((c) => c.hash), [onFeature])
+    assert.deepEqual(allBranchMatches[0].source, { name: 'feat/linear', kind: 'branch' })
+    const currentOnly = await readCommits(dir, { skip: 0, limit: 10, remotes: [], query: 'dev-999', scope: 'current', branch: 'main' })
+    assert.deepEqual(currentOnly, [])
+    const onMain = await readCommits(dir, { skip: 0, limit: 10, remotes: [], query: 'dev-245', scope: 'current', branch: 'main' })
+    assert.deepEqual(onMain.map((c) => c.hash), [body])
+    assert.deepEqual(onMain[0].source, { name: 'main', kind: 'head' })
+
+    // Without a query the graph's commits carry no excerpt or source.
+    const all = await readCommits(dir, { skip: 0, limit: 10, remotes: [] })
+    assert.equal(all.length, 8)
+    assert.ok(all.every((c) => !('bodyMatch' in c) && !('source' in c)))
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

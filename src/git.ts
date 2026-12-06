@@ -5,12 +5,19 @@ import { execFile } from 'node:child_process'
 import { access, readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { uncPath, WSL_EXE, withWslEnv, wslGitArgs, wslTarget } from './wsl.ts'
-import type { Commit, CommitDetails, FileChange, FileStatus, Operation, Ref, RefList, RepoStatus, Stash, WorktreeChanges } from './types'
+import type { Commit, CommitDetails, FileChange, FileStatus, Operation, Ref, RefList, RepoStatus, SearchScope, Stash, WorktreeChanges } from './types'
 
 const FIELD = '\x1f'
 const RECORD = '\x1e'
 // hash, short hash, parents, author, author time (unix s), decorations, subject
 const FORMAT = ['%H', '%h', '%P', '%an', '%at', '%D', '%s'].join('%x1f') + '%x1e'
+
+// Search results add the source ref (%S) and body (%b), to group by branch and excerpt the
+// matching line. NUL-separated (with -z): a message can hold any other byte.
+const SEARCH_FIELDS = ['%H', '%h', '%P', '%an', '%at', '%D', '%s', '%S', '%b']
+const SEARCH_FORMAT = SEARCH_FIELDS.join('%x00')
+const HASH_QUERY = /^[0-9a-f]{4,40}$/i
+const EXCERPT = 140
 
 /** A path git printed for `cwd`'s repository, as Node's `fs` on this machine can open it. */
 async function fsPath(cwd: string, gitPath: string): Promise<string> {
@@ -260,11 +267,175 @@ export function parseRefs(decorations: string, remotes: readonly string[]): Ref[
   })
 }
 
-export async function readCommits(
+/** Splits a search query into terms: whitespace-separated words, with `"quoted phrases"` kept whole. */
+export function parseQuery(query: string): string[] {
+  const terms: string[] = []
+  for (const [, quoted, word] of query.matchAll(/"([^"]*)"?|(\S+)/g)) {
+    const term = (quoted ?? word).trim()
+    if (term) terms.push(term)
+  }
+  return terms
+}
+
+/** The body line that best matches `terms` (ignoring case), cut to about EXCERPT characters around the first hit. */
+function excerpt(body: string, terms: readonly string[]): string | undefined {
+  const needles = terms.map((t) => t.toLowerCase())
+  const lines = body.split('\n')
+  const found =
+    lines.find((line) => {
+      const lower = line.toLowerCase()
+      return needles.every((n) => lower.includes(n))
+    }) ??
+    lines.find((line) => {
+      const lower = line.toLowerCase()
+      return needles.some((n) => lower.includes(n))
+    })
+  if (found === undefined) return undefined
+  const line = found.replace(/\s+/g, ' ').trim()
+  if (line.length <= EXCERPT) return line
+  const lower = line.toLowerCase()
+  let at = line.length
+  let hitLen = 0
+  for (const n of needles) {
+    const i = lower.indexOf(n)
+    if (i >= 0 && i < at) {
+      at = i
+      hitLen = n.length
+    }
+  }
+  if (at === line.length) at = 0
+  const room = Math.max(0, EXCERPT - hitLen)
+  const start = Math.max(0, Math.min(at - Math.floor(room / 2), line.length - EXCERPT))
+  const end = start + EXCERPT
+  return `${start > 0 ? '…' : ''}${line.slice(start, end).trim()}${end < line.length ? '…' : ''}`
+}
+
+function toCommit(fields: string[], remotes: readonly string[]): Commit {
+  const [hash, shortHash, parents, author, at, refs, subject] = fields
+  return {
+    hash,
+    shortHash,
+    parents: parents ? parents.split(' ') : [],
+    author,
+    authoredAt: Number(at) * 1000,
+    subject,
+    refs: parseRefs(refs, remotes)
+  }
+}
+
+function parseLog(out: string, remotes: readonly string[]): Commit[] {
+  return out
+    .split(RECORD)
+    .map((record) => record.replace(/^\r?\n/, ''))
+    .filter((record) => record.length > 0)
+    .map((record) => toCommit(record.split(FIELD), remotes))
+}
+
+/** The commit whose hash starts with `prefix`, or null (unknown, ambiguous or not a commit). */
+async function commitByHash(
   cwd: string,
-  opts: { skip: number; limit: number; remotes: readonly string[] },
+  prefix: string,
+  remotes: readonly string[],
+  signal?: AbortSignal
+): Promise<Commit | null> {
+  try {
+    const out = await git(cwd, ['log', '-1', `--format=${FORMAT}`, `${prefix}^{commit}`, '--'], signal)
+    const commit = parseLog(out, remotes)[0]
+    // A branch or tag can be named like a hash ("cafe"): only a hash match counts.
+    return commit?.hash.startsWith(prefix.toLowerCase()) ? commit : null
+  } catch {
+    return null
+  }
+}
+
+/** Turns a `git log --source` ref name into a typed Ref for grouping search results. */
+function parseSource(raw: string, remotes: readonly string[], branch: string | null): Ref {
+  if (!raw || raw === 'HEAD') return { name: branch ?? 'HEAD', kind: branch ? 'head' : 'detached' }
+  if (remotes.some((r) => raw.startsWith(`${r}/`))) return { name: raw, kind: 'remote' }
+  return { name: raw, kind: 'branch' }
+}
+
+/** True when `hash` is reachable from HEAD. */
+async function isOnHead(cwd: string, hash: string, signal?: AbortSignal): Promise<boolean> {
+  try {
+    await git(cwd, ['merge-base', '--is-ancestor', hash, 'HEAD'], signal)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * One page of the commits whose message contains every term of `query` as plain text, ignoring
+ * case. When `query` is a single hex prefix, a commit whose hash starts with it comes first and
+ * counts as one of the results when paging.
+ */
+async function searchCommits(
+  cwd: string,
+  terms: readonly string[],
+  opts: { skip: number; limit: number; remotes: readonly string[]; scope?: SearchScope; branch?: string | null },
   signal?: AbortSignal
 ): Promise<Commit[]> {
+  const scope: SearchScope = opts.scope ?? 'all'
+  const branch = opts.branch ?? null
+  let byHash = terms.length === 1 && HASH_QUERY.test(terms[0]) ? await commitByHash(cwd, terms[0], opts.remotes, signal) : null
+  if (byHash && scope === 'current' && !(await isOnHead(cwd, byHash.hash, signal))) byHash = null
+  if (byHash) {
+    // One whose message holds the query too is already among the matches, at its own place.
+    const message = await git(cwd, ['log', '-1', '--format=%B', byHash.hash, '--'], signal)
+    if (message.toLowerCase().includes(terms[0].toLowerCase())) byHash = null
+    else {
+      const ref =
+        scope === 'current'
+          ? parseSource('HEAD', opts.remotes, branch)
+          : byHash.refs.find((r) => r.kind === 'head' || r.kind === 'detached') ??
+            byHash.refs.find((r) => r.kind === 'branch') ??
+            byHash.refs.find((r) => r.kind === 'remote') ??
+            ((await isOnHead(cwd, byHash.hash, signal)) ? parseSource('HEAD', opts.remotes, branch) : undefined)
+      if (ref) byHash = { ...byHash, source: ref }
+    }
+  }
+  const revisions = scope === 'current' ? ['HEAD'] : ['HEAD', '--branches', '--exclude=*/HEAD', '--remotes']
+  let out: string
+  try {
+    out = await git(
+      cwd,
+      [
+        'log', '--source', '--topo-order',
+        '--regexp-ignore-case', '--fixed-strings', '--all-match',
+        ...terms.map((t) => `--grep=${t}`),
+        `--skip=${byHash ? Math.max(0, opts.skip - 1) : opts.skip}`, `--max-count=${opts.limit}`,
+        '-z', `--format=${SEARCH_FORMAT}`,
+        ...revisions, '--'
+      ],
+      signal
+    )
+  } catch (error) {
+    if (/does not have any commits|bad default revision|unknown revision/i.test((error as Error).message)) return []
+    throw error
+  }
+  const tokens = out.split('\0')
+  const matches: Commit[] = []
+  const size = SEARCH_FIELDS.length
+  for (let i = 0; i + size <= tokens.length; i += size) {
+    const fields = tokens.slice(i, i + size)
+    const commit = toCommit(fields, opts.remotes)
+    const source = parseSource(fields[7], opts.remotes, branch)
+    const subjectLower = commit.subject.toLowerCase()
+    const missing = terms.filter((t) => !subjectLower.includes(t.toLowerCase()))
+    const bodyMatch = missing.length === 0 ? undefined : excerpt(fields[8], missing)
+    matches.push(bodyMatch ? { ...commit, bodyMatch, source } : { ...commit, source })
+  }
+  return byHash && opts.skip === 0 ? [byHash, ...matches].slice(0, opts.limit) : matches
+}
+
+export async function readCommits(
+  cwd: string,
+  opts: { skip: number; limit: number; remotes: readonly string[]; query?: string; scope?: SearchScope; branch?: string | null },
+  signal?: AbortSignal
+): Promise<Commit[]> {
+  const terms = opts.query ? parseQuery(opts.query) : []
+  if (terms.length > 0) return searchCommits(cwd, terms, opts, signal)
   let out: string
   try {
     out = await git(
@@ -279,22 +450,7 @@ export async function readCommits(
     if (/does not have any commits|bad default revision/i.test((error as Error).message)) return []
     throw error
   }
-  return out
-    .split(RECORD)
-    .map((record) => record.replace(/^\r?\n/, ''))
-    .filter((record) => record.length > 0)
-    .map((record) => {
-      const [hash, shortHash, parents, author, at, refs, subject] = record.split(FIELD)
-      return {
-        hash,
-        shortHash,
-        parents: parents ? parents.split(' ') : [],
-        author,
-        authoredAt: Number(at) * 1000,
-        subject,
-        refs: parseRefs(refs, opts.remotes)
-      }
-    })
+  return parseLog(out, opts.remotes)
 }
 
 // hash, parents, author name/email/time, committer name/email/time, then the raw message last

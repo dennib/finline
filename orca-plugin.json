@@ -26,6 +26,13 @@
         "entry": "src/graph/index.html",
         "ui": "html"
       }
+    ],
+    "commands": [
+      {
+        "id": "searchCommits",
+        "title": "Search commits",
+        "when": "workspace"
+      }
     ]
   },
   "capabilities": [

@@ -1,14 +1,15 @@
 // Panel <-> worker contract, shared by the panel and src/worker.ts.
-import type { ActionResult, Candidate, DetailsLoad, GitAction, GraphLoad, RefsLoad, StatusLoad, WorktreeLoad } from './types'
+import type { ActionResult, Candidate, DetailsLoad, GitAction, GraphLoad, RefsLoad, SearchScope, StatusLoad, WorktreeLoad } from './types'
 
 declare module 'orca' {
   interface PluginRequests {
     /**
      * Resolves the focused workspace's repo and reads `limit` commits after `skip`.
      * `preferredPath` shows another local workspace's repo instead: the person's pick, which also
-     * settles workspaces that share a name and branch.
+     * settles workspaces that share a name and branch. `query` returns only the commits whose message
+     * contains it, or whose hash starts with it.
      */
-    'graph.load': { input: { limit?: number; skip?: number; preferredPath?: string }; output: GraphLoad }
+    'graph.load': { input: { limit?: number; skip?: number; preferredPath?: string; query?: string; scope?: SearchScope }; output: GraphLoad }
     /** Every local workspace's repo, for the panel's repository menu. */
     'repo.list': { input: Record<string, never>; output: { repos: Candidate[] } }
     /**
@@ -32,5 +33,7 @@ declare module 'orca' {
     'repo.changed': { path: string }
     /** Posted when a file in the watched repo's working tree changes (outside the git dir). */
     'worktree.changed': { path: string }
+    /** Posted when the "Search commits" command (or its shortcut) runs. */
+    'search.open': Record<string, never>
   }
 }
