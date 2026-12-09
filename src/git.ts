@@ -6,7 +6,22 @@ import { access, readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { uncPath, WSL_EXE, withWslEnv, wslGitArgs, wslTarget } from './wsl.ts'
 import { excerptOf, hashPrefix, hasAllTerms } from './search.ts'
-import type { Commit, CommitDetails, FileChange, FileStatus, Operation, Ref, RefList, RepoStatus, SearchScope, Stash, WorktreeChanges } from './types'
+import { WORKTREE_REV } from './target.ts'
+import type {
+  Commit,
+  CommitDetails,
+  DiffTarget,
+  FileChange,
+  FileDiff,
+  FileStatus,
+  Operation,
+  Ref,
+  RefList,
+  RepoStatus,
+  SearchScope,
+  Stash,
+  WorktreeChanges
+} from './types'
 
 const FIELD = '\x1f'
 const RECORD = '\x1e'
@@ -201,10 +216,11 @@ export async function readStashes(cwd: string, max: number, signal?: AbortSignal
   }
 }
 
-/** The files of a stash's untracked-files commit (a root commit holding only them). */
-export async function readUntrackedOfStash(cwd: string, hash: string, signal?: AbortSignal): Promise<FileChange[]> {
-  const diff = await git(cwd, ['diff-tree', '-r', '-z', '--raw', '--numstat', '--no-commit-id', '--root', `${hash}^{commit}`], signal)
-  return parseDiffTree(diff).map((file) => ({ ...file, untracked: true }))
+/** The files of a stash's untracked-files commit (a root commit holding only them), each marked to diff in that commit. */
+export async function readUntrackedOfStash(cwd: string, rev: string, signal?: AbortSignal): Promise<FileChange[]> {
+  const { hash } = await resolveCommit(cwd, rev, signal)
+  const diff = await git(cwd, ['diff-tree', '-r', '-z', '--raw', '--numstat', '--no-commit-id', '--root', hash], signal)
+  return parseDiffTree(diff).map((file) => ({ ...file, untracked: true, rev: hash }))
 }
 
 /** The commit `stash@{index}` names now, or null when there is no such stash. */
@@ -393,6 +409,21 @@ export async function readCommits(
 const DETAILS_FORMAT = ['%H', '%P', '%an', '%ae', '%at', '%cn', '%ce', '%ct', '%B'].join('%x1f')
 const STATUSES = new Set<string>(['A', 'M', 'D', 'R', 'C', 'T', 'U', 'X'])
 
+const FULL_HASH = /^[0-9a-f]{40,64}$/
+
+/**
+ * The commit `rev` names, as its full hash with its parents' after it. A hex string may as well
+ * name a blob or a tree, whose content `git show` would print: nothing read from an object goes
+ * into git arguments unless it is a hash that came from here.
+ */
+export async function resolveCommit(cwd: string, rev: string, signal?: AbortSignal): Promise<{ hash: string; parents: string[] }> {
+  const hash = (await git(cwd, ['rev-parse', '--verify', '--quiet', `${rev}^{commit}`], signal)).trim()
+  if (!FULL_HASH.test(hash)) throw new Error(`Not a commit: ${rev}`)
+  const [, ...parents] = (await git(cwd, ['rev-list', '--parents', '-n', '1', hash], signal)).trim().split(' ')
+  if (!parents.every((parent) => FULL_HASH.test(parent))) throw new Error(`Not a commit: ${rev}`)
+  return { hash, parents }
+}
+
 /**
  * Parses `git diff-tree -r -z --raw --numstat` output: every raw record first
  * (`:modes shas status\0path\0[dst\0]`), then the numstat records in the same order
@@ -432,10 +463,10 @@ export async function readCommitDetails(
   maxFiles: number,
   signal?: AbortSignal
 ): Promise<CommitDetails> {
-  const out = await git(cwd, ['show', '-s', '--no-show-signature', `--format=${DETAILS_FORMAT}`, hash], signal)
+  const { hash: full, parents: parentList } = await resolveCommit(cwd, hash, signal)
+  const out = await git(cwd, ['show', '-s', '--no-show-signature', `--format=${DETAILS_FORMAT}`, full], signal)
   const fields = out.split(FIELD)
-  const [full, parents, author, authorEmail, at, committer, committerEmail, ct] = fields
-  const parentList = parents ? parents.split(' ') : []
+  const [, , author, authorEmail, at, committer, committerEmail, ct] = fields
   const comparedTo = parentList[0] ?? null
   // Merges are compared with their first parent, the root commit with the empty tree.
   const range = comparedTo ? [comparedTo, full] : ['--root', full]
@@ -503,6 +534,92 @@ export async function readWorktreeChanges(cwd: string, maxFiles: number, signal?
     files: all.slice(0, maxFiles),
     filesTruncated: files.length + untracked.length > maxFiles
   }
+}
+
+/** A patch is sent whole up to this many bytes of JSON: under the 1 MiB answer cap, with room for the rest. */
+export const MAX_PATCH = 800_000
+// What the patch weighs in the answer: non-ASCII text and escapes take several bytes a character.
+const answerBytes = (patch: string) => Buffer.byteLength(JSON.stringify(patch))
+// Context lines that take in any whole file, so both sides can be read top to bottom.
+const WHOLE_FILE = 1_000_000
+// An untracked file bigger than this is not read: it is reported like a binary one.
+const MAX_UNTRACKED_BYTES = 8 * 1024 * 1024
+
+/** A patch that adds every line of an untracked file, which git itself has no diff for. */
+async function untrackedPatch(path: string, file: string): Promise<string> {
+  const binary = `Binary files /dev/null and b/${file} differ\n`
+  const { size } = await stat(path)
+  if (size > MAX_UNTRACKED_BYTES) return binary
+  const data = await readFile(path)
+  if (data.includes(0)) return binary
+  const lines = data.toString('utf8').split('\n')
+  if (lines[lines.length - 1] === '') lines.pop()
+  if (lines.length === 0) return ''
+  return `--- /dev/null\n+++ b/${file}\n@@ -0,0 +1,${lines.length} @@\n${lines.map((line) => `+${line}`).join('\n')}\n`
+}
+
+/**
+ * One file's diff: a commit against its first parent (nothing, for a root commit), or the working
+ * tree against HEAD. `target.file` and `target.from` are relative to the repository root, as the
+ * file lists give them. The whole file is sent as context; when that is over `maxPatch`, only the
+ * changed regions are, and past that the patch is cut.
+ */
+export async function readFileDiff(
+  cwd: string,
+  target: DiffTarget,
+  signal?: AbortSignal,
+  maxPatch = MAX_PATCH
+): Promise<FileDiff> {
+  const { rev, file, from } = target
+  // Pathspecs are relative to cwd, which may sit below the repository root.
+  const prefix = (await git(cwd, ['rev-parse', '--show-prefix'], signal)).trim()
+  const up = prefix.split('/').filter(Boolean).map(() => '../').join('')
+  let paths = [...(from ? [up + from] : []), up + file]
+  // --literal-pathspecs: a name like `[id].tsx` is that file, not a pattern.
+  const options = (context: number) => ['-M', '--no-ext-diff', `--unified=${context}`]
+  let oldRev: string | null
+  let newRev: string | null
+  let command: (context: number) => string[]
+  if (rev === WORKTREE_REV) {
+    oldRev = (await git(cwd, ['rev-parse', '--verify', 'HEAD'], signal)).trim()
+    newRev = null
+    command = (context) => ['--literal-pathspecs', 'diff', 'HEAD', ...options(context), '--', ...paths]
+  } else {
+    const { hash: full, parents } = await resolveCommit(cwd, rev, signal)
+    const parent = parents[0]
+    oldRev = parent ?? null
+    newRev = full
+    const range = parent ? [parent, full] : ['--root', full]
+    command = (context) => ['--literal-pathspecs', 'diff-tree', '-p', '--no-commit-id', ...options(context), ...range, '--', ...paths]
+  }
+
+  let patch = await git(cwd, command(WHOLE_FILE), signal)
+  let partial = false
+  if (from && /^similarity index 100%$/m.test(patch) && !/^@@ /m.test(patch)) {
+    // Renamed without a change: git prints headers and no lines, so show the file as it is under
+    // its new name. Alone in the pathspec it has no source to be a rename of: every line is added.
+    paths = [up + file]
+    patch = await git(cwd, command(WHOLE_FILE), signal)
+  }
+  if (patch === '' && rev === WORKTREE_REV) {
+    const others = await git(cwd, ['--literal-pathspecs', 'ls-files', '--others', '--exclude-standard', '--', up + file], signal)
+    if (others.trim() !== '') {
+      const top = (await git(cwd, ['rev-parse', '--show-toplevel'], signal)).trim()
+      patch = await untrackedPatch(join(await fsPath(cwd, top), file), file)
+      oldRev = null
+    }
+  } else if (answerBytes(patch) > maxPatch) {
+    patch = await git(cwd, command(3), signal)
+    partial = true
+  }
+  const truncated = answerBytes(patch) > maxPatch
+  if (truncated) partial = true
+  // Cut at a line end, by the share of the patch that fits, until what is left does.
+  for (let size = answerBytes(patch); size > maxPatch; size = answerBytes(patch)) {
+    const keep = Math.floor((patch.length * maxPatch * 0.95) / size)
+    patch = patch.slice(0, patch.lastIndexOf('\n', Math.max(keep - 1, 0)) + 1)
+  }
+  return { file, ...(from ? { from } : {}), oldRev, newRev, patch, partial, truncated }
 }
 
 /** The worktree's own git dir (HEAD, index) and the shared one (refs, packed-refs), as `fs` paths. */

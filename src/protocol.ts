@@ -1,5 +1,5 @@
 // Panel <-> worker contract, shared by the panel and src/worker.ts.
-import type { ActionResult, Candidate, DetailsLoad, GitAction, GraphLoad, RefsLoad, SearchLoad, SearchScope, StatusLoad, WorktreeLoad } from './types'
+import type { ActionResult, Candidate, DetailsLoad, DiffLoad, DiffTarget, GitAction, GraphLoad, RefsLoad, SearchLoad, SearchScope, StatusLoad, WorktreeLoad } from './types'
 
 declare module 'orca' {
   interface PluginRequests {
@@ -18,6 +18,8 @@ declare module 'orca' {
      * what only remote branches reach, as in `graph.load`; `scope: 'branch'` searches only what HEAD reaches.
      */
     'graph.search': { input: { path: string; query: string; remotes?: boolean; scope?: SearchScope }; output: SearchLoad }
+    /** One file's diff, for the diff view: a commit against its first parent, or the working tree against HEAD. */
+    'file.diff': { input: { path: string } & DiffTarget; output: DiffLoad }
     /**
      * Full message, author/committer and changed files of one commit in a repo `graph.load` returned.
      * For a stash, `untracked` is its untracked-files commit, whose files are added to the list.

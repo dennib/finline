@@ -12,6 +12,7 @@ import {
   gitVersion,
   readCommitDetails,
   readCommits,
+  readFileDiff,
   readRefList,
   readStashes,
   readStatus,
@@ -23,8 +24,9 @@ import {
   stashAt
 } from './git'
 import { searchTerms } from './search.ts'
+import { isRev, isSafeRelPath } from './target.ts'
 import { wslFingerprint, wslLookupError, wslTarget, type WslTarget } from './wsl.ts'
-import type { ActionResult, Candidate, DetailsLoad, GraphLoad, RefsLoad, SearchLoad, StatusLoad, WorktreeLoad } from './types'
+import type { ActionResult, Candidate, DetailsLoad, DiffLoad, DiffTarget, GraphLoad, RefsLoad, SearchLoad, StatusLoad, WorktreeLoad } from './types'
 
 const DEFAULT_LIMIT = 200
 // About 250 bytes of JSON per commit keeps a full page well under the 1 MiB answer cap.
@@ -379,6 +381,21 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!served.has(path)) return { ok: false, message: 'Unknown repository; reload the graph.' }
     try {
       return { ok: true, changes: await readWorktreeChanges(path, MAX_FILES, signal) }
+    } catch (error) {
+      return { ok: false, message: (error as Error).message }
+    }
+  })
+
+  orca.panels.handle('file.diff', async ({ path, rev, file, from }, { signal }): Promise<DiffLoad> => {
+    if (!served.has(path)) return { ok: false, message: 'Unknown repository; reload the graph.' }
+    // The fields end up in git arguments and file paths: a hash or the worktree, and paths that
+    // stay inside the repository. readFileDiff then turns a hash into a commit's (resolveCommit).
+    if (typeof rev !== 'string' || !isRev(rev)) return { ok: false, message: `Not a commit hash: ${rev}` }
+    if (typeof file !== 'string' || !isSafeRelPath(file)) return { ok: false, message: `Not a file of the repository: ${file}` }
+    if (from !== undefined && (typeof from !== 'string' || !isSafeRelPath(from))) return { ok: false, message: `Not a file of the repository: ${from}` }
+    const target: DiffTarget = from === undefined ? { rev, file } : { rev, file, from }
+    try {
+      return { ok: true, diff: await readFileDiff(path, target, signal) }
     } catch (error) {
       return { ok: false, message: (error as Error).message }
     }

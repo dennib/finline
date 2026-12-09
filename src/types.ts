@@ -34,6 +34,8 @@ export interface FileChange {
   deleted: number | null
   /** Not tracked by git yet (uncommitted changes, or a stash's untracked files). */
   untracked?: boolean
+  /** The commit to diff this file in, when it is not the one the list belongs to. */
+  rev?: string
 }
 
 /** One entry of `git stash list`. */
@@ -220,3 +222,28 @@ export type SearchScope = 'all' | 'branch'
 
 /** The commits a search found, newest first (a commit named by its hash first of all). */
 export type SearchLoad = { ok: true; commits: Commit[]; /** More matched than were sent. */ truncated: boolean } | { ok: false; message: string }
+
+/** One file's diff to show: `rev` is a commit hash, or 'worktree' for the uncommitted changes. */
+export interface DiffTarget {
+  rev: string
+  file: string
+  /** Source path of a rename or copy. */
+  from?: string
+}
+
+export interface FileDiff {
+  file: string
+  from?: string
+  /** Commit the left side comes from; null when the file did not exist there. */
+  oldRev: string | null
+  /** Commit the right side comes from; null for the working tree. */
+  newRev: string | null
+  /** `git diff` output for the file. */
+  patch: string
+  /** Only the changed regions were sent, with 3 lines of context: the whole file was too big. */
+  partial: boolean
+  /** The patch was cut at the size cap. */
+  truncated: boolean
+}
+
+export type DiffLoad = { ok: true; diff: FileDiff } | { ok: false; message: string }
