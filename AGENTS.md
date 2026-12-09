@@ -11,7 +11,7 @@ Orca's plugin docs live in `stablyai/orca` under `docs/reference/`: `plugin-auth
 ## Commands
 
 ```sh
-node --test src/*.test.ts                                        # layout, git parser and action tests (Node >= 22.18 strips types)
+node --test src/*.test.ts                                        # layout, git parser, diff and action tests (Node >= 22.18 strips types)
 node --test --test-name-pattern="merge" src/layout.test.ts       # a single test
 orca plugin validate .                                           # manifest checks the catalog runs
 orca plugin dev load . [--approve <fingerprint>]                 # load as dev plugin `local.finline`
@@ -70,6 +70,11 @@ Two processes talk through a typed request/post contract (`src/protocol.ts`, whi
 - The first parent always continues the commit's lane and colour. Other parents reuse a lane already heading there, or open one.
 - A merge's edge to a non-first parent more than `LONG_EDGE` (50) rows away is cut into two one-row stubs with arrowheads (`cut: 'out' | 'in'`) that hold no lane in between. Otherwise a run of merges pulling in far commits (e.g. `develop` → `uat` many times) grows a staircase of lanes thousands of rows tall. First-parent edges are never cut.
 - Edges whose parent isn't loaded end at `toRow = rows`. `edgePath` turns an edge into SVG: bend into the lane, run straight, bend into the parent. With a `bend` limit each bend stays one row tall, so lanes run straight through an expanded row.
+
+**Diff** (`src/diff.ts`, pure, shared by panel and tests): one file's `git diff` laid out for display.
+- `parsePatch` reads the hunks; a hunk's length comes from its header, so a removed line that reads `--- a/x` stays content.
+- `splitRows` lays them out side by side: inside a hunk a run of removed lines and the run of added ones after it pair up row by row. `unifiedLines` turns those rows into one column, each change's removed lines before its added ones, each carrying its pair.
+- `wordDiff` marks what changed inside a modified line (shared start and end stay plain). `onlySide` tells an added or deleted file, `changeRuns` and `lineRuns` where the changes are, for an overview.
 
 ## Gotchas
 
