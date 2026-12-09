@@ -263,10 +263,17 @@ export function parseRefs(decorations: string, remotes: readonly string[]): Ref[
 
 /**
  * Which refs a log walks from. Stashes are listed apart (readStashes): from `--all` only the
- * newest would show, as a merge with its helper commits. Without remote branches, what only
- * they reach is left out.
+ * newest would show, as a merge with its helper commits. Orca's own refs (a snapshot commit per
+ * agent turn under refs/orca/checkpoints, and the like) aren't the user's history, so they are
+ * left out too. Without remote branches, what only they reach is left out. `--exclude` must come
+ * before `--all`.
  */
-const logScope = (showRemotes: boolean) => ['--exclude=refs/stash', ...(showRemotes ? [] : ['--exclude=refs/remotes/*']), '--all']
+const logScope = (showRemotes: boolean) => [
+  '--exclude=refs/stash',
+  '--exclude=refs/orca/*',
+  ...(showRemotes ? [] : ['--exclude=refs/remotes/*']),
+  '--all'
+]
 
 function parseLog(out: string, remotes: readonly string[]): (Commit & { body: string })[] {
   return out

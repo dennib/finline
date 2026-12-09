@@ -224,3 +224,28 @@ test('search finds commits by subject, body and branch name, and remote branches
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('the graph and the search leave out the commits Orca keeps under refs/orca (agent checkpoints)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'finline-orca-'))
+  try {
+    const run = (...args: string[]) => git(dir, args)
+    await run('init', '-q', '-b', 'main')
+    await run('config', 'user.email', 'test@example.com')
+    await run('config', 'user.name', 'Test')
+    await writeFile(join(dir, 'a.txt'), 'a\n')
+    await run('add', '.')
+    await run('commit', '-q', '-m', 'init')
+    const head = (await run('rev-parse', 'HEAD')).trim()
+    // What Orca does each agent turn: a snapshot commit on top of HEAD, kept by a ref of its own.
+    const tree = (await run('rev-parse', 'HEAD^{tree}')).trim()
+    const checkpoint = (await run('commit-tree', tree, '-p', head, '-m', 'orca checkpoint')).trim()
+    await run('update-ref', 'refs/orca/checkpoints/abc/turn-1', checkpoint)
+
+    const commits = await readCommits(dir, { skip: 0, limit: 10, remotes: [] })
+    assert.deepEqual(commits.map((c) => c.hash), [head])
+    const found = await searchCommits(dir, ['checkpoint'], { limit: 10, remotes: [] })
+    assert.deepEqual(found.commits, [])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

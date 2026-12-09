@@ -45,6 +45,8 @@ const HASH = /^[0-9a-f]{4,64}$/i
 // Stopped merges, rebases and cherry-picks leave marker files there too.
 const RELEVANT =
   /^(packed-refs|refs[\\/].*|logs[\\/]refs[\\/]stash|(worktrees[\\/][^\\/]+[\\/])?(HEAD|ORIG_HEAD|FETCH_HEAD|MERGE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|index|rebase-merge|rebase-apply))$/
+// Orca writes these on every agent turn (checkpoints); the graph leaves them out, so they never refresh it.
+const ORCA_REFS = /^refs[\\/]orca[\\/]/
 // Remote actions wait on the network; local ones should be quick but a big rebase is not.
 const REMOTE_TIMEOUT_MS = 120_000
 const LOCAL_TIMEOUT_MS = 60_000
@@ -183,7 +185,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const { commonDir } = await gitDirs(path)
       // The common dir holds refs and, under worktrees/<name>, each worktree's HEAD and index.
       watcher = watch(commonDir, { recursive: true }, (_event, file) => {
-        if (file && (!RELEVANT.test(String(file)) || String(file).endsWith('.lock'))) return
+        if (file && (!RELEVANT.test(String(file)) || ORCA_REFS.test(String(file)) || String(file).endsWith('.lock'))) return
         if (timer) clearTimeout(timer)
         timer = setTimeout(() => {
           orca.log(`repo changed (${String(file)}), notifying panels`)
