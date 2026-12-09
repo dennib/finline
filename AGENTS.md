@@ -11,7 +11,7 @@ Orca's plugin docs live in `stablyai/orca` under `docs/reference/`: `plugin-auth
 ## Commands
 
 ```sh
-node --test src/*.test.ts                                        # layout, git parser, diff and action tests (Node >= 22.18 strips types)
+node --test src/*.test.ts                                        # layout, git parser, diff, highlighting and action tests (Node >= 22.18 strips types)
 node --test --test-name-pattern="merge" src/layout.test.ts       # a single test
 orca plugin validate .                                           # manifest checks the catalog runs
 orca plugin dev load . [--approve <fingerprint>]                 # load as dev plugin `local.finline`
@@ -75,6 +75,7 @@ Two processes talk through a typed request/post contract (`src/protocol.ts`, whi
 - `parsePatch` reads the hunks; a hunk's length comes from its header, so a removed line that reads `--- a/x` stays content.
 - `splitRows` lays them out side by side: inside a hunk a run of removed lines and the run of added ones after it pair up row by row. `unifiedLines` turns those rows into one column, each change's removed lines before its added ones, each carrying its pair.
 - `wordDiff` marks what changed inside a modified line (shared start and end stay plain). `onlySide` tells an added or deleted file, `changeRuns` and `lineRuns` where the changes are, for an overview.
+- Code is coloured by `src/highlight.ts` (pure, tested): a small scanner written for Finline, with no dependencies. It works a line at a time and carries a `LineState` (open block comment, multi-line string, open tag) to the file's next line; `languageOf` picks the language from the file name, and `mergeSegments` lays the syntax tokens over `wordDiff`'s changed parts. A new language is an entry in `SPECS` plus its extensions, with a test.
 
 ## Gotchas
 
