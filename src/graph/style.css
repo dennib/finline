@@ -1534,3 +1534,391 @@ mark {
 .row.menu-target {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--orca-primary, #3b82f6) 60%, transparent);
 }
+
+/* ---- Diff view: one file's diff in place of the list ------------------------------------------
+   Red and green are mixed into the background, so removed and added lines sit on whatever the
+   theme paints. Orca gives frames no syntax colours, so those are Finline's own: one palette for
+   dark themes (the default) and one for light ones. Orca puts `light` or `dark` on <html> and swaps
+   it in place; without either class the system preference decides. Each syntax colour keeps a
+   contrast of at least 4.5 on the plain background and on the red and green tints, changed words
+   included, over the greys Orca's sidebar comes in (#171717 to #2a2a2a dark, #f0f0f0 to #fff light). */
+:root {
+  --red: #ef4444;
+  --green: #10b981;
+  --tint: 15%;
+  --tint-no: 24%;
+  --tint-chg: 24%;
+  --t-comment: #abb3bc;
+  --t-string: #ecc48d;
+  --t-number: #f89a7e;
+  --t-keyword: #d0a2f0;
+  --t-literal: #ff9e64;
+  --t-type: #5ccfe6;
+  --t-function: #8fb4ff;
+  --t-attr: #ffcb6b;
+  --t-tag: #5ccfe6;
+  --code-font: ui-monospace, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+  --code-size: 12px;
+}
+
+/* The light palette, twice: when Orca says light, and when it says nothing and the system does. */
+:root.light {
+  --red: #dc2626;
+  --green: #15803d;
+  --tint: 11%;
+  --tint-no: 20%;
+  --tint-chg: 18%;
+  --t-comment: #555c65;
+  --t-string: #7a4f00;
+  --t-number: #a1340a;
+  --t-keyword: #6d28d9;
+  --t-literal: #92450a;
+  --t-type: #0b6476;
+  --t-function: #1d4dd6;
+  --t-attr: #8a2f10;
+  --t-tag: #0b6476;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not(.dark):not(.light) {
+    --red: #dc2626;
+    --green: #15803d;
+    --tint: 11%;
+    --tint-no: 20%;
+    --tint-chg: 18%;
+    --t-comment: #555c65;
+    --t-string: #7a4f00;
+    --t-number: #a1340a;
+    --t-keyword: #6d28d9;
+    --t-literal: #92450a;
+    --t-type: #0b6476;
+    --t-function: #1d4dd6;
+    --t-attr: #8a2f10;
+    --t-tag: #0b6476;
+  }
+}
+
+.diffview {
+  --del: color-mix(in srgb, var(--red) var(--tint), var(--bg));
+  --del-no: color-mix(in srgb, var(--red) var(--tint-no), var(--bg));
+  --del-chg: color-mix(in srgb, var(--red) var(--tint-chg), var(--bg));
+  --add: color-mix(in srgb, var(--green) var(--tint), var(--bg));
+  --add-no: color-mix(in srgb, var(--green) var(--tint-no), var(--bg));
+  --add-chg: color-mix(in srgb, var(--green) var(--tint-chg), var(--bg));
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.dv-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--border);
+  flex: none;
+  min-height: 32px;
+}
+
+.dv-bar .icon {
+  flex: none;
+  color: var(--muted);
+}
+
+.dv-bar .icon:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+
+.dv-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dv-path .dir,
+.dv-path .arrow {
+  color: var(--muted);
+}
+
+.dv-path .base {
+  font-weight: 600;
+}
+
+.dv-path .arrow {
+  margin: 0 4px;
+}
+
+.dv-stat {
+  display: flex;
+  gap: 4px;
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.dv-stat .plus {
+  color: var(--green);
+}
+
+.dv-stat .minus {
+  color: var(--red);
+}
+
+.dv-spacer {
+  flex: 1;
+}
+
+.dv-nav {
+  display: flex;
+  align-items: center;
+  flex: none;
+}
+
+.dv-count {
+  min-width: 40px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.dv-banner {
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, #f59e0b 14%, var(--bg));
+  flex: none;
+}
+
+.dv-sides {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  flex: none;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-1);
+  color: var(--muted);
+  font: 11px/1 var(--code-font);
+}
+
+.dv-sides.single {
+  grid-template-columns: 1fr;
+}
+
+.dv-side {
+  padding: 5px 10px;
+}
+
+.dv-side + .dv-side {
+  border-left: 1px solid var(--border);
+}
+
+.dv-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.dv-rows {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  font: var(--code-size) / 1.5 var(--code-font);
+  tab-size: 4;
+  outline: none;
+  --no-w: 5ch;
+}
+
+.dv-rows:focus-visible {
+  box-shadow: inset 0 0 0 1px var(--orca-primary, #3b82f6);
+}
+
+/* One column: the old and new line numbers, then the code. */
+.dv-line {
+  display: grid;
+  grid-template-columns: var(--no-w) var(--no-w) minmax(0, 1fr);
+}
+
+/* An added or deleted file has one number column. */
+.dv-rows.single .dv-line {
+  grid-template-columns: var(--no-w) minmax(0, 1fr);
+}
+
+/* Two columns: old on the left, new on the right. */
+.dv-row {
+  display: grid;
+  grid-template-columns: var(--no-w) minmax(0, 1fr) var(--no-w) minmax(0, 1fr);
+}
+
+.dv-row > :nth-child(3) {
+  border-left: 1px solid var(--border);
+}
+
+.dv-no {
+  padding: 0 1ch;
+  color: var(--muted);
+  text-align: right;
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.8;
+}
+
+.dv-code {
+  padding: 0 1ch;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.dv-code.del {
+  background: var(--del);
+}
+
+.dv-no.del {
+  background: var(--del-no);
+}
+
+.dv-code.add {
+  background: var(--add);
+}
+
+.dv-no.add {
+  background: var(--add-no);
+}
+
+/* Changed words come in several spans (one per syntax token), so they stay square to join up. */
+.dv-code.del .chg {
+  background: var(--del-chg);
+}
+
+.dv-code.add .chg {
+  background: var(--add-chg);
+}
+
+/* Nothing on this side: the line exists only in the other file. */
+.dv-no.empty,
+.dv-code.empty {
+  background: repeating-linear-gradient(135deg, transparent 0 5px, var(--surface-2) 5px 6px);
+}
+
+.t-comment {
+  color: var(--t-comment);
+  font-style: italic;
+}
+
+.t-string {
+  color: var(--t-string);
+}
+
+.t-number {
+  color: var(--t-number);
+}
+
+.t-keyword {
+  color: var(--t-keyword);
+}
+
+.t-literal {
+  color: var(--t-literal);
+}
+
+.t-type {
+  color: var(--t-type);
+}
+
+.t-function {
+  color: var(--t-function);
+}
+
+.t-attr {
+  color: var(--t-attr);
+}
+
+.t-tag {
+  color: var(--t-tag);
+}
+
+.dv-gap {
+  padding: 1px 0;
+  border-block: 1px solid var(--border);
+  background: var(--surface-1);
+  color: var(--muted);
+  text-align: center;
+  user-select: none;
+}
+
+/* Overview beside the scrollbar: a mark for every run of changes, at its place in the file. */
+.dv-map {
+  flex: none;
+  width: 12px;
+  border-left: 1px solid var(--border);
+  background: var(--surface-1);
+  cursor: pointer;
+  touch-action: none;
+}
+
+.dv-track {
+  position: relative;
+}
+
+.dv-mark {
+  position: absolute;
+  left: 2px;
+  right: 2px;
+  border-radius: 1px;
+}
+
+.dv-mark.del {
+  background: var(--red);
+}
+
+.dv-mark.add {
+  background: var(--green);
+}
+
+/* A changed line side by side: the old half red, the new half green. */
+.dv-mark.mod {
+  background: linear-gradient(to right, var(--red) 50%, var(--green) 50%);
+}
+
+.dv-view {
+  position: absolute;
+  left: 0;
+  right: 0;
+  min-height: 6px;
+  border-block: 1px solid color-mix(in srgb, var(--fg) 70%, transparent);
+  background: color-mix(in srgb, var(--fg) 28%, transparent);
+  pointer-events: none;
+}
+
+.dv-notice {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.dv-notice p {
+  margin: 0;
+  max-width: 40ch;
+}
+
+.dv-button {
+  padding: 4px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--fg);
+  font: inherit;
+  cursor: pointer;
+}
+
+.dv-button:hover {
+  background: var(--hover);
+}

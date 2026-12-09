@@ -3,6 +3,7 @@
 // posts `repo.changed` or Orca reports `workspace.changed`. Git actions live in actions.ts.
 import { edgePath, layoutGraph, type Layout } from '../layout.ts'
 import { hasAllTerms, searchTerms, splitMarks } from '../search.ts'
+import { WORKTREE_REV } from '../target.ts'
 import type {
   Candidate,
   Commit,
@@ -21,6 +22,7 @@ import type {
   WorktreeLoad
 } from '../types.ts'
 import { commitMenu, createToolbar, initActions, initBranchSwitcher, refMenu, renderBanner, stashMenu, worktreeMenu } from './actions.ts'
+import { createDiffView } from './diffview.ts'
 import { el, icon, ICONS, moving, svg } from './dom.ts'
 import { orca } from './frame.ts'
 import { openMenu, toast, tooltip, type MenuEntry } from './overlay.ts'
@@ -279,6 +281,8 @@ async function showInGraph(hash: string): Promise<void> {
 }
 
 function openSearch(): void {
+  // The results show in the list, which an open diff covers.
+  diffView.close()
   searchBoxEl.hidden = false
   searchEl.setAttribute('aria-expanded', 'true')
   searchInputEl.focus()
@@ -356,6 +360,7 @@ async function apply(result: GraphLoad, append: boolean): Promise<void> {
     stashes = []
     hasMore = false
     detailsCache.clear()
+    diffView.close()
     select(null)
     renderList()
     setStatus(null)
@@ -373,6 +378,7 @@ async function apply(result: GraphLoad, append: boolean): Promise<void> {
   if (switched) {
     status = null // the other repo's: no uncommitted-changes row until this one's status arrives
     detailsCache.clear()
+    diffView.close()
     select(null)
     listEl.scrollTop = 0
   }
@@ -394,6 +400,20 @@ let status: RepoStatus | null = null
 let statusSeq = 0
 const toolbar = createToolbar()
 refreshEl.closest('header')?.after(toolbar.node)
+// A file's diff takes the list's place; the list keeps its scroll for when it comes back.
+let listScroll = 0
+const diffView = createDiffView({
+  onToggle: (open) => {
+    if (open) listScroll = listEl.scrollTop
+    listEl.hidden = open
+    if (!open) {
+      listEl.scrollTop = listScroll
+      drawGraph()
+      listEl.focus({ preventScroll: true })
+    }
+  }
+})
+listEl.after(diffView.node)
 // The repository name in the header is a button: it points the graph at another workspace's repository.
 const switchRepoEl = $<HTMLButtonElement>('switch-repo')
 
@@ -443,7 +463,7 @@ function setStatus(next: RepoStatus | null): void {
 // ---- Uncommitted changes: a row above the commits, linked to HEAD ----------------------------
 
 /** The uncommitted-changes row's id; never a hex hash, so no git command ever gets it. */
-const WORKTREE = 'worktree'
+const WORKTREE = WORKTREE_REV
 
 /** Files with uncommitted changes (staged, unstaged, untracked, conflicted); 0 when clean. */
 function wipCount(): number {
@@ -984,7 +1004,7 @@ function renderWorktree(changes: WorktreeChanges): void {
   }
   info.append(meta)
   const grid = el('div', 'details-grid')
-  grid.append(info, renderFiles(changes.files, changes.filesTruncated))
+  grid.append(info, renderFiles(changes.files, changes.filesTruncated, WORKTREE))
   morphDetails(() => detailsEl.replaceChildren(detailsControls(), grid))
 }
 
@@ -1054,7 +1074,7 @@ function renderDetails(d: CommitDetails): void {
 
   const grid = el('div', 'details-grid')
   const mergeBase = !stash && d.parents.length > 1 && d.comparedTo ? d.comparedTo : undefined
-  grid.append(info, renderFiles(d.files, d.filesTruncated, mergeBase))
+  grid.append(info, renderFiles(d.files, d.filesTruncated, d.hash, mergeBase))
   morphDetails(() => detailsEl.replaceChildren(detailsControls(), grid))
 }
 
@@ -1129,7 +1149,7 @@ const byName = (a: string, b: string) => a.localeCompare(b, undefined, { sensiti
 const baseName = (path: string) => path.slice(path.lastIndexOf('/') + 1)
 
 /** Folders first, then files, each by name; every folder folds on click. */
-function renderFolderContents(folder: Folder): HTMLElement {
+function renderFolderContents(folder: Folder, rev: string): HTMLElement {
   const list = el('ul', 'tree')
   for (const child of [...folder.folders.values()].sort((a, b) => byName(a.name, b.name))) {
     const { label, folder: shown } = compact(child)
@@ -1138,7 +1158,7 @@ function renderFolderContents(folder: Folder): HTMLElement {
     toggle.type = 'button'
     toggle.setAttribute('aria-expanded', 'true')
     toggle.append(chevron(), treeIcon('folder'), el('span', 'name', label))
-    const contents = renderFolderContents(shown)
+    const contents = renderFolderContents(shown, rev)
     toggle.addEventListener('click', () => {
       const open = toggle.getAttribute('aria-expanded') !== 'true'
       toggle.setAttribute('aria-expanded', String(open))
@@ -1159,15 +1179,27 @@ function renderFolderContents(folder: Folder): HTMLElement {
     list.append(item)
   }
   for (const file of [...folder.files].sort((a, b) => byName(baseName(a.path), baseName(b.path)))) {
-    list.append(renderFile(file))
+    const item = el('li', '')
+    item.append(renderFile(file, rev))
+    list.append(item)
   }
   return list
 }
 
-function renderFile(file: FileChange): HTMLElement {
-  const item = el('li', `tree-row file s-${file.status}${file.untracked ? ' untracked' : ''}`)
+/** Opens a file's diff in place of the list: `rev` is the commit, or `WORKTREE` for uncommitted changes. */
+function openDiff(file: FileChange, rev: string, opener: HTMLElement): void {
+  if (!repo) return
+  diffView.open({ path: repo.path, rev, file: file.path, ...(file.from ? { from: file.from } : {}) }, opener)
+}
+
+/** A file of a commit, or of the uncommitted changes (`rev` is `WORKTREE`): a click opens its diff. */
+function renderFile(file: FileChange, rev: string): HTMLElement {
+  const item = el('button', `tree-row file s-${file.status}${file.untracked ? ' untracked' : ''}`)
+  item.type = 'button'
   const what = file.untracked ? 'Untracked' : STATUS_NAMES[file.status]
-  item.title = `${what}: ${file.from ? `${file.from} → ${file.path}` : file.path}`
+  item.title = `${what}: ${file.from ? `${file.from} → ${file.path}` : file.path}\nClick to open the diff`
+  // A stash's untracked files live in a commit of their own.
+  item.addEventListener('click', () => openDiff(file, file.rev ?? rev, item))
   item.append(treeIcon('file'), el('span', 'name', baseName(file.path)))
   if (file.from) item.append(el('span', 'from', `← ${file.from}`))
   if (file.added !== null) {
@@ -1192,8 +1224,11 @@ function treeIcon(kind: 'folder' | 'file'): SVGSVGElement {
   return node
 }
 
-/** `mergeBase` labels a merge's list with the first parent it is compared with. */
-function renderFiles(files: FileChange[], truncated: boolean, mergeBase?: string): HTMLElement {
+/**
+ * `rev` is what a click on a file diffs: the commit, or `WORKTREE`. `mergeBase` labels a merge's
+ * list with the first parent it is compared with.
+ */
+function renderFiles(files: FileChange[], truncated: boolean, rev: string, mergeBase?: string): HTMLElement {
   const section = el('div', 'details-files')
   const added = files.reduce((sum, f) => sum + (f.added ?? 0), 0)
   const deleted = files.reduce((sum, f) => sum + (f.deleted ?? 0), 0)
@@ -1210,7 +1245,7 @@ function renderFiles(files: FileChange[], truncated: boolean, mergeBase?: string
     section.append(el('p', 'pending', 'No file changes.'))
     return section
   }
-  section.append(renderFolderContents(buildTree(files)))
+  section.append(renderFolderContents(buildTree(files), rev))
   if (truncated) section.append(el('p', 'pending', `Only the first ${files.length} files are listed.`))
   return section
 }
@@ -1371,10 +1406,15 @@ switchRepoEl.addEventListener('click', () => void openRepoMenu())
 tooltip(refreshEl, () => ({ label: 'Reload the graph and the status' }))
 initBranchSwitcher(branchEl)
 
-orca.plugin.on('repo.changed', () => void refresh())
-// A file was saved or deleted: only the uncommitted-changes row (and its open details) moves.
+orca.plugin.on('repo.changed', () => {
+  void refresh()
+  if (repo) diffView.refreshWorktree(repo.path)
+})
+// A file was saved or deleted: only the uncommitted-changes row (and its open details and diff) moves.
 orca.plugin.on('worktree.changed', (payload: { path: string }) => {
-  if (payload.path === repo?.path) void loadStatus()
+  if (payload.path !== repo?.path) return
+  void loadStatus()
+  diffView.refreshWorktree(payload.path)
 })
 // Fires when focus moves to another workspace (its first delivery on subscribe is not relied on).
 orca.on('workspace.changed', () => {
